@@ -1,0 +1,755 @@
+/**************************************************
+* Dispositivo Ankora *
+* TCC de Desenho Industrial UFF *
+* Natasha Sales Xavier *
+* Programador primário :  Ícaro Dias dos Santos *
+* Co-Orientador : Rainer Zanghi *
+* 2025.2 *
+***************************************************/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "driver/ledc.h"
+#include <ARVORE.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ----- Pinos / config -----
+#define SDA_PIN 8
+#define SCL_PIN 9
+#define OLED_ADDR 0x3C
+#define OLED_W 128
+#define OLED_H 64
+
+// Config do canal PWM
+#define BUZZ_CH 0
+
+const int S1_PIN = 4; // RPI-1031 S1
+const int S2_PIN = 5; // RPI-1031 S2
+
+const int ENC_CLK = 2; // encoder A (interrupt)
+const int ENC_DT = 3;  // encoder B
+const int ENC_SW = 6;  // encoder switch/button
+
+const int BUZZ_PIN = 1; // buzzer
+
+// ----- Estado -----
+volatile long encSteps = 0;
+volatile bool encMoved = false;
+
+long setSeconds = 60; // tempo configurado (s)
+long remaining = 60;  // tempo restante (s)
+bool running = false;
+
+unsigned long lastTick = 0;
+unsigned long lastDisplay = 0;
+
+// buzzer non-blocking
+bool buzzOn = false;
+unsigned long buzzStart = 0;
+unsigned long buzzLastToggle = 0;
+int buzzState = LOW;
+
+// tilt calibration: armazenamos padrão neutro e padrão direita
+int neutral_s1 = -1;
+int neutral_s2 = -1;
+int right_s1 = -1;
+int right_s2 = -1;
+bool displayRotated = false;
+bool lastTiltState = false;
+
+Adafruit_SSD1306 display(OLED_W, OLED_H, &Wire, -1);
+
+// button debounce / longpress
+const unsigned long DEBOUNCE_MS = 40;
+const unsigned long LONGPRESS_MS = 1000;
+unsigned long swPressTime = 0;
+bool swLastState = HIGH;
+unsigned long swLastChange = 0;
+bool longHandled = false;
+
+bool clearStarted = false;
+bool clearDone = false;
+unsigned long clearStartTime = 0;
+
+//  FUNção
+
+// ---------- Variáveis (globais) ----------
+const int nImages = 15;               // número de imagens disponíveis
+const uint8_t *progressImgs[nImages]; // preencha com img1..img15 no setup()
+
+bool tiltStarted = false;          // flag que o tilt ativou a sequência
+unsigned long seqStartMillis = 0;  // quando a sequência começou
+unsigned long nextImageMillis = 0; // quando trocar para a próxima imagem
+unsigned long imageIntervalMs = 0; // intervalo entre imagens (ms)
+int imgIndex = 0;                  // índice atual da imagem mostrada
+bool seqFinished = false;          // terminou a sequência de imagens
+
+void drawBitmapFull(Adafruit_SSD1306 &display,
+                    const uint8_t *bitmap,
+                    int w, int h)
+{
+    display.clearDisplay();
+    display.drawBitmap(0, 0, bitmap, w, h, SSD1306_WHITE);
+    display.display();
+    delay(3000);
+}
+
+void drawBitmap(Adafruit_SSD1306 &display,
+                    const uint8_t *bitmap,
+                    int w, int h)
+{
+    display.clearDisplay();
+    display.drawBitmap(0, 0, bitmap, w, h, SSD1306_WHITE);
+    display.display();
+}
+
+// função bloqueante — não usar se precisar que o loop continue fazendo outras coisas
+void waitForClickBlock()
+{
+    // garante que o pino esteja configurado como INPUT_PULLUP antes
+    // espera o botão ser solto (se estiver preso)
+    while (digitalRead(ENC_SW) == LOW)
+    {
+        delay(10);
+    }
+
+    // agora espera o próximo pressionamento (HIGH -> LOW)
+    while (true)
+    {
+        if (digitalRead(ENC_SW) == LOW)
+        {
+            // debounce: confirma que permanece pressionado
+            unsigned long t0 = millis();
+            while (millis() - t0 < 30)
+            {
+                if (digitalRead(ENC_SW) == HIGH)
+                {
+                    // bounce, volta ao loop externo
+                    goto cont;
+                }
+            }
+            // pressão válida detectada
+            break;
+        }
+    cont:
+        delay(5);
+    }
+
+    // pequeno aguardo para evitar retriggers rápidos
+    delay(300);
+}
+
+void setupBuzzer()
+{
+    ledcAttachPin(BUZZ_PIN, BUZZ_CH);
+    ledcWriteTone(BUZZ_CH, 0);
+}
+
+// Toca uma melodia curta
+void playMelody()
+{
+    int notas[] = {880, 988, 1047, 1318, 0, 1318}; // frequências (Hz)
+    int tempo[] = {150, 150, 150, 300, 150, 300};  // duração (ms)
+    int n = sizeof(notas) / sizeof(notas[0]);
+
+    for (int i = 0; i < n; i++)
+    {
+        if (notas[i] == 0)
+        {
+            ledcWriteTone(BUZZ_CH, 0); // pausa
+        }
+        else
+        {
+            ledcWriteTone(BUZZ_CH, notas[i]);
+        }
+        delay(tempo[i]);
+    }
+    ledcWriteTone(BUZZ_CH, 0); // garante desligar no final
+}
+
+void drawBitmapFullBuzzer(Adafruit_SSD1306 &display,
+                          const uint8_t *bitmap,
+                          int w, int h)
+{
+    display.clearDisplay();
+    display.drawBitmap(0, 0, bitmap, w, h, SSD1306_WHITE);
+    display.display();
+    playMelody();
+    waitForClickBlock();
+}
+
+// ----- funções utilitárias -----
+String formatTime(long secs)
+{
+    if (secs < 0)
+        secs = 0;
+    int m = secs / 60;
+    int s = secs % 60;
+    char buf[8];
+    sprintf(buf, "%02d:%02d", m, s);
+    return String(buf);
+}
+
+// ----- display update (só mostra horário) -----
+void updateDisplay(long remainingSec)
+{
+    display.clearDisplay();
+    display.setTextSize(3);
+    display.setTextColor(SSD1306_WHITE);
+
+    // center time text
+    String tm = formatTime(remainingSec);
+    int16_t x1, y1;
+    uint16_t w, h;
+    display.getTextBounds(tm, 0, 0, &x1, &y1, &w, &h);
+    int x = (OLED_W - w) / 2;
+    int y = (OLED_H - h) / 2;
+    display.setCursor(x, y);
+    display.print(tm);
+    display.display();
+}
+
+// --- 2) usar desenho não-bloqueante ao iniciar
+void startSequenceOnTilt()
+{
+    if (nImages <= 0)
+        return;
+    if (tiltStarted)
+        return;
+
+    long totalSec = remaining;
+    if (totalSec <= 0)
+        totalSec = 1;
+    imageIntervalMs = (unsigned long)((unsigned long long)totalSec * 1000ULL / (unsigned long)nImages);
+    if (imageIntervalMs == 0)
+        imageIntervalMs = 1;
+
+    tiltStarted = true;
+    seqFinished = false;
+    seqStartMillis = millis();
+    nextImageMillis = seqStartMillis + imageIntervalMs;
+    imgIndex = 0;
+
+    if (progressImgs[0] != nullptr)
+    {
+        drawBitmap(display, progressImgs[0], 128, 64);
+    }
+}
+
+// --- 3) nova função para parar a sequência e resetar estado relevante
+void stopSequence()
+{
+    if (!tiltStarted && seqFinished == false)
+        return; // nada a fazer
+    tiltStarted = false;
+    seqFinished = true;
+    imgIndex = 0;
+    imageIntervalMs = 0;
+    seqStartMillis = 0;
+    nextImageMillis = 0;
+    // redesenha o display de tempo imediatamente (para voltar à UI normal)
+    updateDisplay(remaining);
+}
+
+// ---------- gerencia a evolução das imagens (chame no loop) ----------
+void handleImageSequence(unsigned long now)
+{
+    if (!tiltStarted || seqFinished)
+        return;
+
+    // se timer acabou, marca fim da sequência
+    if (!running && remaining == 0)
+    {
+        seqFinished = true;
+        return;
+    }
+
+    // se já exibimos todas as imagens, marca fim
+    if (imgIndex >= nImages - 1)
+    {
+        // opcional: mantem a última imagem até o fim do timer
+        return;
+    }
+
+    // trocar de imagem quando chegar o momento
+    if ((long long)now >= (long long)nextImageMillis)
+    {
+        imgIndex++;
+        if (imgIndex >= nImages)
+        {
+            imgIndex = nImages - 1;
+            seqFinished = true;
+        }
+        // desenha a imagem nova
+        if (progressImgs[imgIndex] != nullptr)
+        {
+            drawBitmapFull(display, progressImgs[imgIndex], 128, 64);
+        }
+        // agenda próxima troca
+        nextImageMillis += imageIntervalMs;
+    }
+}
+
+void printAnkoraFull(Adafruit_SSD1306 &display)
+{
+    display.clearDisplay();
+    display.setTextSize(3);
+    display.setTextColor(SSD1306_WHITE);
+    drawBitmapFull(display, logo, 128, 64);
+    display.display();
+}
+
+// função bloqueante — não usar se precisar que o loop continue fazendo outras coisas
+void waitForClickBlocking()
+{
+    // limpa tela antes de pedir o clique
+    display.clearDisplay();
+    display.display();
+
+    // garante que o pino esteja configurado como INPUT_PULLUP antes
+    // espera o botão ser solto (se estiver preso)
+    while (digitalRead(ENC_SW) == LOW)
+    {
+        delay(10);
+    }
+
+    // agora espera o próximo pressionamento (HIGH -> LOW)
+    while (true)
+    {
+        if (digitalRead(ENC_SW) == LOW)
+        {
+            // debounce: confirma que permanece pressionado
+            unsigned long t0 = millis();
+            while (millis() - t0 < 300)
+            {
+                if (digitalRead(ENC_SW) == HIGH)
+                {
+                    // bounce, volta ao loop externo
+                    goto cont;
+                }
+            }
+            // pressão válida detectada
+            break;
+        }
+    cont:
+        delay(5);
+    }
+
+    // pequeno aguardo para evitar retriggers rápidos
+    delay(60);
+
+    // ação pós-clique
+    printAnkoraFull(display);
+}
+
+// Sem calibração: assume neutro = S1=HIGH, S2=HIGH (caso comum).
+// Se seu módulo usar outro padrão, mude INVERT_LOGIC para true para inverter a decisão.
+const bool INVERT_LOGIC = true; // se o comportamento ficar invertido, troque para true
+
+// lê os pinos várias vezes e retorna a média booleana (0 ou 1)
+int samplePinDigital(int pin, unsigned long ms = 120)
+{
+    unsigned long t0 = millis();
+    int cHigh = 0, cLow = 0;
+    while (millis() - t0 < ms)
+    {
+        if (digitalRead(pin))
+            cHigh++;
+        else
+            cLow++;
+        delay(6);
+    }
+    return (cHigh > cLow) ? 1 : 0;
+}
+
+// função principal: retorna true quando deve rotacionar (tilt detectado)
+bool checkTiltNoCalib()
+{
+    // padrão neutro assumido aqui (common): S1=1, S2=1
+    const int assumedNeutralS1 = 1;
+    const int assumedNeutralS2 = 1;
+
+    int s1 = samplePinDigital(S1_PIN, 100);
+    int s2 = samplePinDigital(S2_PIN, 100);
+
+    bool isNeutral = (s1 == assumedNeutralS1) && (s2 == assumedNeutralS2);
+    bool tiltDetected = !isNeutral;
+
+    if (INVERT_LOGIC)
+        tiltDetected = !tiltDetected;
+    return tiltDetected;
+}
+
+// ----- ISR encoder -----
+void IRAM_ATTR onEncoderCLK()
+{
+    int clk = digitalRead(ENC_CLK);
+    int dt = digitalRead(ENC_DT);
+    if (dt != clk)
+        encSteps++;
+    else
+        encSteps--;
+    encMoved = true;
+}
+
+void beepOnce()
+{
+    digitalWrite(BUZZ_PIN, HIGH);
+    delay(40);
+    digitalWrite(BUZZ_PIN, LOW);
+}
+
+void startBuzzSequence(unsigned long durationMs)
+{
+    buzzOn = true;
+    buzzStart = millis();
+    buzzLastToggle = millis();
+    buzzState = LOW;
+}
+
+void stopBuzz()
+{
+    buzzOn = false;
+    digitalWrite(BUZZ_PIN, LOW);
+}
+
+// simples média de leitura digital para reduzir ruído
+void samplePins(int &out1, int &out2, unsigned long ms = 450)
+{
+    unsigned long t0 = millis();
+    int c1h = 0, c1l = 0, c2h = 0, c2l = 0;
+    while (millis() - t0 < ms)
+    {
+        int v1 = digitalRead(S1_PIN);
+        int v2 = digitalRead(S2_PIN);
+        if (v1)
+            c1h++;
+        else
+            c1l++;
+        if (v2)
+            c2h++;
+        else
+            c2l++;
+        delay(6);
+    }
+    out1 = (c1h > c1l) ? 1 : 0;
+    out2 = (c2h > c2l) ? 1 : 0;
+}
+
+// verifica se o estado atual corresponde ao padrao direita (rotacionar)
+bool isTiltRight()
+{
+    int s1 = digitalRead(S1_PIN);
+    int s2 = digitalRead(S2_PIN);
+    // se nao foi calibrado corretamente, cai fora
+    if (neutral_s1 < 0 || right_s1 < 0)
+        return false;
+    // compara com right pattern
+    return (s1 == right_s1) && (s2 == right_s2);
+}
+
+// ----- setup -----
+void setup()
+{
+    Serial.begin(115200);
+    pinMode(BUZZ_PIN, OUTPUT);
+    digitalWrite(BUZZ_PIN, LOW);
+
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(400000);
+
+    Serial.printf("Inicializando");
+    setupBuzzer();
+
+    // tenta inicializar o OLED até "tentativasMax"
+    // se falhar todas, reinicia o ESP
+    int tentativasMax = 5;
+    int contador = 0;
+
+    bool ok = false;
+
+    while (contador < tentativasMax)
+    {
+        Serial.printf("Tentando inicializar OLED (%d/%d)...\n",
+                      contador + 1, tentativasMax);
+
+        ok = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+
+        if (ok)
+        {
+            Serial.println("OLED inicializado com sucesso!");
+            break;
+        }
+
+        Serial.println("Falhou. Aguardando...");
+        delay(500);
+        contador++;
+    }
+
+    // preencha o array com suas imagens PROGMEM (img1..img15)
+    progressImgs[0] = img1;
+    progressImgs[1] = img2;
+    progressImgs[2] = img3;
+    progressImgs[3] = img4;
+    progressImgs[4] = img5;
+    progressImgs[5] = img6;
+    progressImgs[6] = img7;
+    progressImgs[7] = img8;
+    progressImgs[8] = img9;
+    progressImgs[9] = img10;
+    progressImgs[10] = img11;
+    progressImgs[11] = img12;
+    progressImgs[12] = img13;
+    progressImgs[13] = img14;
+    progressImgs[14] = img15;
+
+    if (!ok)
+    {
+        Serial.println("Falha critica no OLED. Reiniciando ESP...");
+        delay(1000);
+        ESP.restart(); // reinicia o ESP32
+    }
+
+    // em algum lugar:
+    Serial.println("Pressione o botão para continuar...");
+    waitForClickBlocking();
+    Serial.println("Ok, seguindo.");
+
+    pinMode(S1_PIN, INPUT_PULLUP);
+    pinMode(S2_PIN, INPUT_PULLUP);
+
+    pinMode(ENC_CLK, INPUT_PULLUP);
+    pinMode(ENC_DT, INPUT_PULLUP);
+    pinMode(ENC_SW, INPUT_PULLUP);
+
+    attachInterrupt(digitalPinToInterrupt(ENC_CLK), onEncoderCLK, RISING);
+
+    remaining = setSeconds;
+    lastTick = millis();
+    lastDisplay = millis();
+}
+
+// ----- loop -----
+void loop()
+{
+    unsigned long now = millis();
+
+    // encoder steps
+    if (encMoved)
+    {
+        noInterrupts();
+        long steps = encSteps;
+        encSteps = 0;
+        encMoved = false;
+        interrupts();
+
+        setSeconds += steps;
+        if (setSeconds < 0)
+            setSeconds = 0;
+        if (setSeconds > 3600L * 5)
+            setSeconds = 3600L * 5; // max 5h
+        if (!running)
+            remaining = setSeconds;
+        Serial.printf("Encoder steps=%ld set=%ld\n", steps, setSeconds);
+    }
+
+    // --- BOTAO: limpeza/long/short (2s..5s reset handled elsewhere) ---
+    bool sw = digitalRead(ENC_SW);
+    static const unsigned long CLEAR_MS = 5000;
+
+    if (sw == LOW)
+    {
+        if (!clearStarted)
+        {
+            clearStarted = true;
+            clearStartTime = now;
+        }
+        else
+        {
+            if (!clearDone && (now - clearStartTime >= CLEAR_MS))
+            {
+                clearDone = true;
+                printAnkoraFull(display);
+                waitForClickBlocking();
+            }
+        }
+    }
+    else
+    {
+        clearStarted = false;
+        clearDone = false;
+    }
+
+    if (sw != swLastState && (now - swLastChange) > DEBOUNCE_MS)
+    {
+        swLastChange = now;
+        swLastState = sw;
+        if (sw == LOW)
+        {
+            swPressTime = now;
+            longHandled = false;
+        }
+        else
+        {
+            // botão solto -> tratar curto / início-pausa
+            if (!longHandled)
+            {
+                // short press -> toggle start/pause
+                running = !running;
+                Serial.printf("Botao short -> running=%d\n", running);
+                beepOnce();
+
+                // se acabamos de iniciar (running==true), escolhe comportamento:
+                // se sensor está inclinado no momento, inicia sequência de imagens
+                bool tiltNow = checkTiltNoCalib();
+                if (running && tiltNow && !tiltStarted)
+                {
+                    startSequenceOnTilt();
+                    Serial.println("Inicio por botão + tilt detectado -> startSequenceOnTilt()");
+                }
+                // se iniciamos e NÃO há tilt, garantimos que não mostramos imagens
+                // (tiltStarted permanece false)
+            }
+            swPressTime = 0;
+            longHandled = false;
+        }
+    }
+
+    // detect long press (reset) - existe LONGPRESS_MS
+    if (swLastState == LOW && swPressTime != 0 && !longHandled)
+    {
+        if (now - swPressTime >= LONGPRESS_MS)
+        {
+            // long press -> reset timer
+            running = false;
+            setSeconds = 0;
+            remaining = 0;
+            longHandled = true;
+            Serial.println("Botao long -> reset");
+            for (int i = 0; i < 2; ++i)
+            {
+                beepOnce();
+                delay(80);
+            }
+        }
+    }
+
+    // --- TILT handling no loop (substituir trecho antigo) ---
+    bool tiltRight = checkTiltNoCalib();
+
+    // caso tenha acabado de inclinar (false -> true) e timer roda, inicia a seq
+    if (tiltRight && !tiltStarted)
+    {
+        if (running)
+        {
+            startSequenceOnTilt();
+            Serial.println("Tilt detectado -> inicia sequencia");
+        }
+    }
+
+    // se voltou para a posição neutra, pare a sequência imediatamente
+    if (!tiltRight && tiltStarted)
+    {
+        stopSequence();
+        Serial.println("Tilt voltou -> sequencia parada, voltando ao timer");
+    }
+
+    // atualiza rotação do display (mantém sua lógica)
+    if (tiltRight != lastTiltState)
+    {
+        lastTiltState = tiltRight;
+        displayRotated = tiltRight;
+        Serial.printf("Tilt right changed -> %d\n", tiltRight);
+    }
+
+    // gerencia a sequencia de imagens (não bloqueante) — chama sempre
+    handleImageSequence(now);
+
+    // countdown
+    if (running)
+    {
+        if (now - lastTick >= 1000)
+        {
+            lastTick = now;
+            if (remaining > 0)
+                remaining--;
+            else
+            {
+                // finished
+                running = false;
+                remaining = 0;
+                Serial.println("Timer acabou");
+                // mostra a imagem final (última do conjunto) e toca buzzer
+
+                if (!tiltStarted)
+                {
+                    if (sucesso != nullptr)
+                    {
+                        drawBitmapFullBuzzer(display, sucesso, 128, 64);
+                    }
+                }else{
+                    
+                    if (sucessoVestical != nullptr)
+                    {
+                        drawBitmapFullBuzzer(display, sucessoVestical, 128, 64);
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        remaining = setSeconds;
+    }
+
+    // buzzer pattern while buzzOn (non-blocking)
+    if (buzzOn)
+    {
+        if (now - buzzStart >= 5000)
+            stopBuzz();
+        else
+        {
+            if (now - buzzLastToggle >= 200)
+            {
+                buzzLastToggle = now;
+                buzzState = !buzzState;
+                digitalWrite(BUZZ_PIN, buzzState ? HIGH : LOW);
+            }
+        }
+    }
+
+    // --- DISPLAY: se sequência ativa (tiltStarted) as imagens já são desenhadas por handleImageSequence()
+    // se não há sequência ativa, mostramos o tempo normalmente
+    if (now - lastDisplay >= 50)
+    {
+        lastDisplay = now;
+        if (!tiltStarted)
+        {
+            // sem sequência => mostrar tempo normal
+            updateDisplay(remaining); // esta função não deve fazer clearDisplay se quiser sobrepor; aqui assumimos que limpa
+        }
+        // else
+        // {
+        //     // com sequência ativa, opcional: sobrepor o tempo por cima da imagem
+        //     // se quer isso, desenhe texto sem clear:
+        //     display.clearDisplay();
+        //     display.setTextSize(2);
+        //     display.setTextColor(SSD1306_WHITE);
+        //     String tm = formatTime(remaining);
+        //     int16_t x1, y1;
+        //     uint16_t w, h;
+        //     display.getTextBounds(tm, 0, 0, &x1, &y1, &w, &h);
+        //     int x = (OLED_W - w) / 2;
+        //     int y = (OLED_H - h) / 2;
+        //     display.setCursor(x, y);
+        //     display.print(tm);
+        //     display.display();
+        // }
+    }
+
+    delay(5);
+}
+
+#pragma once
+#include <Arduino.h>
